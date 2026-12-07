@@ -59,11 +59,15 @@ typedef struct
 	long	in_count, in_used ;
 	long	out_count, out_gen ;
 
-	int		coeff_half_len, index_inc ;
+	int		coeff_half_len, coeff_table_len, index_inc ;
+	int		quality ;
+	int		filter_length ;
+	double	transition_band ;
 
 	double	src_ratio, input_index ;
 
 	coeff_t const	*coeffs ;
+	coeff_t			*owned_coeffs ;
 
 	int		b_current, b_end, b_real_end, b_len ;
 
@@ -162,6 +166,159 @@ int_div_ceil (int divident, int divisor) /* == (int) ceil ((float) divident / di
 }
 
 /*----------------------------------------------------------------------------------------
+** Runtime generation of the configurable anti-alias filter.
+*/
+
+#define	PROFILE_INCREMENT	128
+#define	SINC_PI				3.14159265358979323846264338327950288
+
+static double
+bessel_i0 (double x)
+{	double sum = 1.0, term = 1.0, xx = 0.25 * x * x ;
+	int k ;
+
+	for (k = 1 ; k < 64 ; k++)
+	{	term *= xx / (k * k) ;
+		sum += term ;
+		if (term < 1e-18 * sum)
+			break ;
+		} ;
+
+	return sum ;
+} /* bessel_i0 */
+
+static coeff_t *
+sinc_generate_coeffs (const SRC_FILTER_PROFILE *profile, double transition_band,
+			int *coeff_half_len, int *coeff_table_len, int *index_inc)
+{	double fc, beta, sum, x, window ;
+	int half_table, m, length ;
+	coeff_t *coeffs ;
+
+	if (transition_band <= 0.0)
+		transition_band = profile->transition_band ;
+
+	if (transition_band <= 0.0 || transition_band > 0.5)
+		return NULL ;
+
+	/* Transition band is measured as a fraction of Nyquist. */
+	fc = 0.5 * (1.0 - 0.5 * transition_band) ;
+	beta = 0.1102 * (profile->alias_suppression_db - 8.7) ;
+	if (beta < 1e-6)
+		beta = 1e-6 ;
+
+	half_table = (int) ceil (0.5 * profile->filter_length * PROFILE_INCREMENT) ;
+	length = half_table + 4 ;
+	coeffs = (coeff_t *) calloc (length, sizeof (coeff_t)) ;
+	if (!coeffs)
+		return NULL ;
+
+	sum = 0.0 ;
+	for (m = 0 ; m <= half_table ; m++)
+	{	double t = (double) m / PROFILE_INCREMENT ;
+		double sinc_value ;
+
+		if (m == 0)
+			sinc_value = 1.0 ;
+		else
+			sinc_value = sin (2.0 * SINC_PI * fc * t) / (2.0 * SINC_PI * fc * t) ;
+
+		x = (double) m / (0.5 * profile->filter_length * PROFILE_INCREMENT) ;
+		window = (x >= 1.0) ? 0.0 :
+			bessel_i0 (beta * sqrt (MAX (0.0, 1.0 - x * x))) / bessel_i0 (beta) ;
+		coeffs [m] = (coeff_t) (sinc_value * window) ;
+		sum += (m == 0 ? coeffs [m] : 2.0 * coeffs [m]) ;
+		} ;
+
+	if (sum <= 0.0)
+	{
+		free (coeffs) ;
+		return NULL ;
+	}
+
+	for (m = 0 ; m <= half_table ; m++)
+		coeffs [m] = (coeff_t) (PROFILE_INCREMENT * coeffs [m] / sum) ;
+
+	*coeff_half_len = half_table ;
+	*coeff_table_len = length ;
+	*index_inc = PROFILE_INCREMENT ;
+
+	return coeffs ;
+} /* sinc_generate_coeffs */
+
+static int
+sinc_calc_b_len (int coeff_half_len, int index_inc, int channels)
+{
+	int b_len ;
+
+	b_len = 3 * (int) psf_lrint ((coeff_half_len + 2.0) / index_inc * SRC_MAX_RATIO + 1) ;
+	b_len = MAX (b_len, 4096) ;
+	b_len *= channels ;
+	b_len += 1 ;
+
+	return b_len ;
+} /* sinc_calc_b_len */
+
+static void
+sinc_filter_reset_state (SINC_FILTER *filter)
+{
+	filter->b_current = filter->b_end = 0 ;
+	filter->b_real_end = -1 ;
+	filter->src_ratio = filter->input_index = 0.0 ;
+} /* sinc_filter_reset_state */
+
+static SRC_ERROR
+sinc_filter_set_profile (SINC_FILTER *filter, int channels, int quality,
+			double transition_band)
+{	const SRC_FILTER_PROFILE *profile ;
+	coeff_t *coeffs ;
+	float *buffer ;
+	int coeff_half_len, coeff_table_len, index_inc, b_len ;
+
+	if ((profile = src_get_filter_profile (quality)) == NULL)
+		return SRC_ERR_BAD_QUALITY ;
+
+	if (transition_band <= 0.0)
+		transition_band = profile->transition_band ;
+
+	if (! (transition_band > 0.0 && transition_band <= 0.5))
+		return SRC_ERR_BAD_TRANSITION_BAND ;
+
+	if ((coeffs = sinc_generate_coeffs (profile, transition_band,
+			&coeff_half_len, &coeff_table_len, &index_inc)) == NULL)
+		return SRC_ERR_MALLOC_FAILED ;
+
+	b_len = sinc_calc_b_len (coeff_half_len, index_inc, channels) ;
+	buffer = (float *) calloc (b_len + channels, sizeof (float)) ;
+	if (!buffer)
+	{
+		free (coeffs) ;
+		return SRC_ERR_MALLOC_FAILED ;
+	}
+
+	if (filter->owned_coeffs)
+		free (filter->owned_coeffs) ;
+	if (filter->buffer)
+		free (filter->buffer) ;
+
+	filter->coeffs = coeffs ;
+	filter->owned_coeffs = coeffs ;
+	filter->coeff_half_len = coeff_half_len ;
+	filter->coeff_table_len = coeff_table_len ;
+	filter->index_inc = index_inc ;
+	filter->quality = quality ;
+	filter->filter_length = profile->filter_length ;
+	filter->transition_band = transition_band ;
+	filter->buffer = buffer ;
+	filter->b_len = b_len ;
+
+	sinc_filter_reset_state (filter) ;
+	memset (filter->buffer, 0, filter->b_len * sizeof (filter->buffer [0])) ;
+	memset (filter->buffer + filter->b_len, 0xAA, channels * sizeof (filter->buffer [0])) ;
+
+	return SRC_ERR_NO_ERROR ;
+} /* sinc_filter_set_profile */
+
+/*----------------------------------------------------------------------------------------
 */
 
 LIBSAMPLERATE_DLL_PRIVATE const char*
@@ -176,6 +333,9 @@ sinc_get_name (int src_enum)
 
 		case SRC_SINC_FASTEST :
 			return "Fastest Sinc Interpolator" ;
+
+		case SRC_SINC_CONFIGURABLE :
+			return "Configurable Sinc Interpolator" ;
 
 		default: break ;
 		} ;
@@ -196,6 +356,9 @@ sinc_get_description (int src_enum)
 		case SRC_SINC_BEST_QUALITY :
 			return "Band limited sinc interpolation, best quality, 144dB SNR, 96% BW." ;
 
+		case SRC_SINC_CONFIGURABLE :
+			return "Band limited sinc interpolation with selectable anti-alias quality tier and transition band." ;
+
 		default :
 			break ;
 		} ;
@@ -208,7 +371,8 @@ sinc_filter_new (int converter_type, int channels)
 {
 	assert (converter_type == SRC_SINC_FASTEST ||
 		converter_type == SRC_SINC_MEDIUM_QUALITY ||
-		converter_type == SRC_SINC_BEST_QUALITY) ;
+		converter_type == SRC_SINC_BEST_QUALITY ||
+		converter_type == SRC_SINC_CONFIGURABLE) ;
 	assert (channels > 0 && channels <= MAX_CHANNELS) ;
 
 	SINC_FILTER *priv = (SINC_FILTER *) calloc (1, sizeof (SINC_FILTER)) ;
@@ -238,12 +402,23 @@ sinc_filter_new (int converter_type, int channels)
 			priv->index_inc = slow_high_qual_coeffs.increment ;
 			break ;
 #endif
+		case SRC_SINC_CONFIGURABLE :
+			{
+				SRC_ERROR error = sinc_filter_set_profile (priv, channels,
+					SRC_QUALITY_HIGH, 0.0) ;
+				if (error != SRC_ERR_NO_ERROR)
+				{
+					free (priv) ;
+					return NULL ;
+				}
+				return priv ;
+			}
 		}
 
-		priv->b_len = 3 * (int) psf_lrint ((priv->coeff_half_len + 2.0) / priv->index_inc * SRC_MAX_RATIO + 1) ;
-		priv->b_len = MAX (priv->b_len, 4096) ;
-		priv->b_len *= channels ;
-		priv->b_len += 1 ; // There is a <= check against samples_in_hand requiring a buffer bigger than the calculation above
+		priv->quality = -1 ;
+		priv->transition_band = 0.0 ;
+		priv->filter_length = 2 * (int) psf_lrint (priv->coeff_half_len / priv->index_inc) ;
+		priv->b_len = sinc_calc_b_len (priv->coeff_half_len, priv->index_inc, channels) ;
 
 
 		priv->buffer = (float *) calloc (priv->b_len + channels, sizeof (float)) ;
@@ -262,7 +437,8 @@ sinc_state_new (int converter_type, int channels, SRC_ERROR *error)
 {
 	assert (converter_type == SRC_SINC_FASTEST ||
 		converter_type == SRC_SINC_MEDIUM_QUALITY ||
-		converter_type == SRC_SINC_BEST_QUALITY) ;
+		converter_type == SRC_SINC_BEST_QUALITY ||
+		converter_type == SRC_SINC_CONFIGURABLE) ;
 	assert (channels > 0) ;
 	assert (error != NULL) ;
 
@@ -281,6 +457,14 @@ sinc_state_new (int converter_type, int channels, SRC_ERROR *error)
 
 	state->channels = channels ;
 	state->mode = SRC_MODE_PROCESS ;
+	state->quality = -1 ;
+	state->transition_band = 0.0 ;
+	if (converter_type == SRC_SINC_CONFIGURABLE)
+	{
+		const SRC_FILTER_PROFILE *profile = src_get_filter_profile (SRC_QUALITY_HIGH) ;
+		state->quality = SRC_QUALITY_HIGH ;
+		state->transition_band = profile->transition_band ;
+	}
 
 	if (state->channels == 1)
 		state->vt = &sinc_mono_state_vt ;
@@ -327,6 +511,166 @@ sinc_reset (SRC_STATE *state)
 	memset (filter->buffer + filter->b_len, 0xAA, state->channels * sizeof (filter->buffer [0])) ;
 } /* sinc_reset */
 
+LIBSAMPLERATE_DLL_PRIVATE int
+sinc_state_set_quality (SRC_STATE *state, int quality, double transition_band)
+{
+	SINC_FILTER *filter ;
+	SRC_ERROR error ;
+
+	if (state == NULL || state->private_data == NULL)
+		return SRC_ERR_BAD_STATE ;
+
+	filter = (SINC_FILTER *) state->private_data ;
+	error = sinc_filter_set_profile (filter, state->channels, quality, transition_band) ;
+	if (error != SRC_ERR_NO_ERROR)
+	{
+		state->error = error ;
+		return error ;
+	}
+
+	state->quality = quality ;
+	state->transition_band = filter->transition_band ;
+
+	return src_reset (state) ;
+} /* sinc_state_set_quality */
+
+static double
+sinc_coeff_interp (const SINC_FILTER *filter, double index)
+{	int indx = (int) floor (index) ;
+	double frac ;
+
+	if (index <= 0.0)
+		return filter->coeffs [0] ;
+
+	if (indx + 1 >= filter->coeff_half_len + 2)
+		return 0.0 ;
+
+	frac = index - indx ;
+	return filter->coeffs [indx] +
+		frac * (filter->coeffs [indx + 1] - filter->coeffs [indx]) ;
+} /* sinc_coeff_interp */
+
+static double
+sinc_filter_response (const SINC_FILTER *filter, double frequency, double step)
+{	double h, phase, max_index ;
+	long n, max_n ;
+
+	max_index = filter->coeff_half_len + 1.0 ;
+	max_n = (long) floor (max_index / step) ;
+	if (max_n < 0)
+		max_n = 0 ;
+
+	h = sinc_coeff_interp (filter, 0.0) ;
+	for (n = 1 ; n <= max_n ; n++)
+	{
+		double index = n * step ;
+		double coefficient = sinc_coeff_interp (filter, index) ;
+
+		if (coefficient == 0.0)
+			continue ;
+
+		phase = 2.0 * SINC_PI * frequency * n ;
+		h += 2.0 * coefficient * cos (phase) ;
+	}
+
+	return h ;
+} /* sinc_filter_response */
+
+static double
+sinc_continuous_response (const SINC_FILTER *filter, double frequency)
+{	double h, phase ;
+	int m, max_m ;
+
+	max_m = filter->coeff_half_len ;
+	h = sinc_coeff_interp (filter, 0.0) ;
+	for (m = 1 ; m <= max_m ; m++)
+	{
+		double coefficient = sinc_coeff_interp (filter, m) ;
+
+		if (coefficient == 0.0)
+			continue ;
+
+		phase = 2.0 * SINC_PI * frequency * m / filter->index_inc ;
+		h += 2.0 * coefficient * cos (phase) ;
+	}
+
+	return h / filter->index_inc ;
+} /* sinc_continuous_response */
+
+LIBSAMPLERATE_DLL_PRIVATE int
+sinc_measure_aliasing (SRC_STATE *state, double src_ratio, SRC_ALIAS_MEASUREMENT *result)
+{
+	SINC_FILTER *filter ;
+	double stopband_edge, stopband_end, step = 0.0, f, worst_gain = 0.0 ;
+	double worst_frequency = 0.5 ;
+	int k, measurements ;
+
+	if (state == NULL || state->private_data == NULL || result == NULL)
+		return SRC_ERR_BAD_STATE ;
+
+	filter = (SINC_FILTER *) state->private_data ;
+	if (filter->coeffs == NULL)
+		return SRC_ERR_NO_PRIVATE ;
+
+	memset (result, 0, sizeof (*result)) ;
+	result->quality = filter->quality ;
+	result->filter_length = filter->filter_length ;
+	result->transition_band = filter->transition_band ;
+	if (src_ratio < 1.0)
+		step = filter->index_inc * src_ratio ;
+
+	if (src_ratio == 1.0)
+	{
+		result->suppression_db = 300.0 ;
+		result->worst_frequency = 0.5 ;
+		result->stopband_edge = 0.5 ;
+		return SRC_ERR_NO_ERROR ;
+	}
+
+	if (src_ratio < 1.0)
+	{
+		stopband_edge = 0.5 * src_ratio ;
+		stopband_end = 0.5 ;
+	}
+	else
+	{
+		stopband_edge = 0.5 ;
+		stopband_end = MIN (0.5 * src_ratio, 8.0) ;
+	}
+
+	result->stopband_edge = stopband_edge ;
+	measurements = 1024 ;
+
+	for (k = 0 ; k < measurements ; k++)
+	{
+		double gain ;
+
+		if (measurements == 1 || stopband_end <= stopband_edge)
+			f = stopband_edge ;
+		else
+			f = stopband_edge + (stopband_end - stopband_edge) * k / (measurements - 1) ;
+
+		if (src_ratio < 1.0)
+			gain = fabs (sinc_filter_response (filter, f, step)) ;
+		else
+			gain = fabs (sinc_continuous_response (filter, f)) ;
+		if (gain > worst_gain)
+		{
+			worst_gain = gain ;
+			worst_frequency = f ;
+		}
+	}
+
+	if (worst_gain <= 1e-15)
+		result->suppression_db = 300.0 ;
+	else
+		result->suppression_db = -20.0 * log10 (worst_gain) ;
+
+	result->worst_frequency = worst_frequency ;
+
+	return SRC_ERR_NO_ERROR ;
+} /* sinc_measure_aliasing */
+
 static SRC_STATE *
 sinc_copy (SRC_STATE *state)
 {
@@ -349,9 +693,25 @@ sinc_copy (SRC_STATE *state)
 		return NULL ;
 	}
 	memcpy (to_filter, from_filter, sizeof (SINC_FILTER)) ;
+	to_filter->owned_coeffs = NULL ;
+	if (from_filter->owned_coeffs)
+	{
+		to_filter->owned_coeffs = (coeff_t *) malloc (sizeof (coeff_t) * from_filter->coeff_table_len) ;
+		if (!to_filter->owned_coeffs)
+		{
+			free (to) ;
+			free (to_filter) ;
+			return NULL ;
+		}
+		memcpy (to_filter->owned_coeffs, from_filter->owned_coeffs,
+				sizeof (coeff_t) * from_filter->coeff_table_len) ;
+		to_filter->coeffs = to_filter->owned_coeffs ;
+	}
 	to_filter->buffer = (float *) malloc (sizeof (float) * (from_filter->b_len + state->channels)) ;
 	if (!to_filter->buffer)
 	{
+		if (to_filter->owned_coeffs)
+			free (to_filter->owned_coeffs) ;
 		free (to) ;
 		free (to_filter) ;
 		return NULL ;
@@ -1238,6 +1598,11 @@ sinc_close (SRC_STATE *state)
 		SINC_FILTER *sinc = (SINC_FILTER *) state->private_data ;
 		if (sinc)
 		{
+			if (sinc->owned_coeffs)
+			{
+				free (sinc->owned_coeffs) ;
+				sinc->owned_coeffs = NULL ;
+			}
 			if (sinc->buffer)
 			{
 				free (sinc->buffer) ;

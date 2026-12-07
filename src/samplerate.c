@@ -18,7 +18,24 @@
 #include	"samplerate.h"
 #include	"common.h"
 
+static const SRC_FILTER_PROFILE filter_profiles [] =
+{
+	{	SRC_QUALITY_LOW,		"Low",		32,	0.25,	50.0	},
+	{	SRC_QUALITY_MEDIUM,		"Medium",	64,	0.14,	70.0	},
+	{	SRC_QUALITY_HIGH,		"High",		128,	0.10,	90.0	},
+	{	SRC_QUALITY_HIGHEST,	"Highest",	160,	0.08,	95.0	},
+} ;
+
 static SRC_STATE *psrc_set_converter (int converter_type, int channels, int *error) ;
+
+static int
+converter_is_sinc (int converter_type)
+{
+	return converter_type == SRC_SINC_BEST_QUALITY ||
+		converter_type == SRC_SINC_MEDIUM_QUALITY ||
+		converter_type == SRC_SINC_FASTEST ||
+		converter_type == SRC_SINC_CONFIGURABLE ;
+} /* converter_is_sinc */
 
 
 SRC_STATE *
@@ -26,6 +43,48 @@ src_new (int converter_type, int channels, int *error)
 {
 	return psrc_set_converter (converter_type, channels, error) ;
 } /* src_new */
+
+SRC_STATE *
+src_new_with_quality (int quality, double transition_band, int channels, int *error)
+{
+	int temp_error ;
+	SRC_STATE *state ;
+	const SRC_FILTER_PROFILE *profile ;
+
+	if ((profile = src_get_filter_profile (quality)) == NULL)
+	{
+		if (error)
+			*error = SRC_ERR_BAD_QUALITY ;
+		return NULL ;
+	}
+
+	state = src_new (SRC_SINC_CONFIGURABLE, channels, &temp_error) ;
+	if (state == NULL)
+	{
+		if (error)
+			*error = temp_error ;
+		return NULL ;
+	}
+
+	if (sinc_state_set_quality (state, quality,
+			transition_band > 0.0 ? transition_band : profile->transition_band) != 0)
+	{
+		temp_error = (int) state->error ;
+		src_delete (state) ;
+		if (error)
+			*error = temp_error ;
+		return NULL ;
+	}
+
+	state->quality = quality ;
+	state->transition_band = transition_band > 0.0 ? transition_band :
+		profile->transition_band ;
+
+	if (error)
+		*error = SRC_ERR_NO_ERROR ;
+
+	return state ;
+} /* src_new_with_quality */
 
 SRC_STATE*
 src_clone (SRC_STATE* orig, int *error)
@@ -251,6 +310,116 @@ src_set_ratio (SRC_STATE *state, double new_ratio)
 	return SRC_ERR_NO_ERROR ;
 } /* src_set_ratio */
 
+const SRC_FILTER_PROFILE *
+src_get_filter_profiles (int *count)
+{
+	if (count)
+		*count = ARRAY_LEN (filter_profiles) ;
+
+	return filter_profiles ;
+} /* src_get_filter_profiles */
+
+const SRC_FILTER_PROFILE *
+src_get_filter_profile (int quality)
+{
+	if (quality < 0 || quality >= ARRAY_LEN (filter_profiles))
+		return NULL ;
+
+	return filter_profiles + quality ;
+} /* src_get_filter_profile */
+
+int
+src_set_quality (SRC_STATE *state, int quality)
+{
+	const SRC_FILTER_PROFILE *profile ;
+
+	if (state == NULL)
+		return SRC_ERR_BAD_STATE ;
+
+	if ((profile = src_get_filter_profile (quality)) == NULL)
+		return SRC_ERR_BAD_QUALITY ;
+
+	if (! converter_is_sinc (state->converter_type))
+		return SRC_ERR_UNSUPPORTED_OPERATION ;
+
+	return sinc_state_set_quality (state, quality, profile->transition_band) ;
+} /* src_set_quality */
+
+int
+src_set_transition_band (SRC_STATE *state, double transition_band)
+{
+	int quality ;
+	const SRC_FILTER_PROFILE *profile ;
+
+	if (state == NULL)
+		return SRC_ERR_BAD_STATE ;
+
+	if (! converter_is_sinc (state->converter_type))
+		return SRC_ERR_UNSUPPORTED_OPERATION ;
+
+	if (transition_band <= 0.0)
+	{
+		quality = state->quality >= 0 ? state->quality : SRC_QUALITY_HIGH ;
+		if ((profile = src_get_filter_profile (quality)) == NULL)
+			return SRC_ERR_BAD_QUALITY ;
+		transition_band = profile->transition_band ;
+	}
+
+	if (! (transition_band > 0.0 && transition_band <= 0.5))
+		return SRC_ERR_BAD_TRANSITION_BAND ;
+
+	quality = state->quality >= 0 ? state->quality : SRC_QUALITY_HIGH ;
+
+	return sinc_state_set_quality (state, quality, transition_band) ;
+} /* src_set_transition_band */
+
+int
+src_get_quality (SRC_STATE *state)
+{
+	if (state == NULL || ! converter_is_sinc (state->converter_type))
+		return -1 ;
+
+	return state->quality ;
+} /* src_get_quality */
+
+double
+src_get_transition_band (SRC_STATE *state)
+{
+	if (state == NULL || ! converter_is_sinc (state->converter_type))
+		return 0.0 ;
+
+	return state->transition_band ;
+} /* src_get_transition_band */
+
+int
+src_measure_aliasing (SRC_STATE *state, double src_ratio, SRC_ALIAS_MEASUREMENT *result)
+{
+	if (state == NULL)
+		return SRC_ERR_BAD_STATE ;
+
+	if (result == NULL)
+		return SRC_ERR_BAD_DATA ;
+
+	if (! converter_is_sinc (state->converter_type))
+		return SRC_ERR_UNSUPPORTED_OPERATION ;
+
+	if (is_bad_src_ratio (src_ratio))
+		return SRC_ERR_BAD_SRC_RATIO ;
+
+	return sinc_measure_aliasing (state, src_ratio, result) ;
+} /* src_measure_aliasing */
+
+double
+src_measure_aliasing_db (SRC_STATE *state, double src_ratio)
+{
+	SRC_ALIAS_MEASUREMENT measurement ;
+
+	if (src_measure_aliasing (state, src_ratio, &measurement) != 0)
+		return 0.0 ;
+
+	return measurement.suppression_db ;
+} /* src_measure_aliasing_db */
+
 int
 src_get_channels (SRC_STATE *state)
 {
@@ -392,6 +561,12 @@ src_strerror (int error)
 				return "Internal error : Bad length in prepare_data ()." ;
 		case SRC_ERR_BAD_INTERNAL_STATE :
 				return "Error : Someone is trampling on my internal state." ;
+		case SRC_ERR_BAD_QUALITY :
+				return "Invalid anti-alias filter quality tier." ;
+		case SRC_ERR_BAD_TRANSITION_BAND :
+				return "Transition band must be in the range (0, 0.5] of Nyquist." ;
+		case SRC_ERR_UNSUPPORTED_OPERATION :
+				return "This converter does not support the requested operation." ;
 
 		case SRC_ERR_MAX_ERROR :
 				return "Placeholder. No error defined for this error number." ;
@@ -508,6 +683,9 @@ psrc_set_converter (int converter_type, int channels, int *error)
 		state = sinc_state_new (converter_type, channels, &temp_error) ;
 		break ;
 #endif
+	case SRC_SINC_CONFIGURABLE :
+		state = sinc_state_new (converter_type, channels, &temp_error) ;
+		break ;
 	case SRC_ZERO_ORDER_HOLD :
 		state = zoh_state_new (channels, &temp_error) ;
 		break ;
@@ -522,6 +700,9 @@ psrc_set_converter (int converter_type, int channels, int *error)
 
 	if (error)
 		*error = (int) temp_error ;
+
+	if (state)
+		state->converter_type = converter_type ;
 
 	return state ;
 } /* psrc_set_converter */

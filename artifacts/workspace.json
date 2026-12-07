@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid72146",
+  "B": "/home/dev/feedback/uid72146",
+  "sha": "e1ec568a3ead3eceb60fa80d803336ac97c08bcf",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "libsndfile",
+    "repo": "libsamplerate",
+    "sha": "e1ec568a3ead3eceb60fa80d803336ac97c08bcf"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "libsamplerate",
+    "cloneUrl": "https://github.com/RobertaWilde/libsamplerate.git"
+  },
+  "at": "2026-12-07T17:19:02.035Z"
+}

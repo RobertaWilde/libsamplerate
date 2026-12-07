@@ -129,6 +129,9 @@ typedef enum SRC_ERROR
 	SRC_ERR_NO_VARIABLE_RATIO,
 	SRC_ERR_SINC_PREPARE_DATA_BAD_LEN,
 	SRC_ERR_BAD_INTERNAL_STATE,
+	SRC_ERR_BAD_QUALITY,
+	SRC_ERR_BAD_TRANSITION_BAND,
+	SRC_ERR_UNSUPPORTED_OPERATION,
 
 	/* This must be the last error number. */
 	SRC_ERR_MAX_ERROR
@@ -160,6 +163,9 @@ struct SRC_STATE_tag
 
 	SRC_ERROR	error ;
 	int		channels ;
+	int		converter_type ;
+	int		quality ;
+	double	transition_band ;
 
 	/* SRC_MODE_PROCESS or SRC_MODE_CALLBACK */
 	enum SRC_MODE	mode ;
@@ -179,6 +185,8 @@ const char* sinc_get_name (int src_enum) ;
 const char* sinc_get_description (int src_enum) ;
 
 SRC_STATE *sinc_state_new (int converter_type, int channels, SRC_ERROR *error) ;
+int sinc_state_set_quality (SRC_STATE *state, int quality, double transition_band) ;
+int sinc_measure_aliasing (SRC_STATE *state, double src_ratio, SRC_ALIAS_MEASUREMENT *result) ;
 
 /* In src_linear.c */
 const char* linear_get_name (int src_enum) ;
